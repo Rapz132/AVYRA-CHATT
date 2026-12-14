@@ -24,10 +24,23 @@ jobs:
       - name: Generate folder android
         run: flutter create --platforms=android --project-name avyra --org com.avyra .
 
-      - name: Nama app AVYRA dan izin INTERNET
+      - name: Nama app AVYRA, izin INTERNET dan notifikasi
         run: |
           sed -i 's#android:label="[^"]*"#android:label="AVYRA"#' android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+
+      - name: Baca konfigurasi Firebase
+        env:
+          GSJ: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GSJ" ]; then
+            echo "FB_PROJECT_ID=$(echo "$GSJ" | jq -r '.project_info.project_id')" >> $GITHUB_ENV
+            echo "FB_SENDER_ID=$(echo "$GSJ" | jq -r '.project_info.project_number')" >> $GITHUB_ENV
+            echo "FB_APP_ID=$(echo "$GSJ" | jq -r '.client[0].client_info.mobilesdk_app_id')" >> $GITHUB_ENV
+            echo "FB_API_KEY=$(echo "$GSJ" | jq -r '.client[0].api_key[0].current_key')" >> $GITHUB_ENV
+          else
+            echo "GOOGLE_SERVICES_JSON belum diisi, notifikasi dinonaktifkan"
+          fi
 
       - run: flutter pub get
 
@@ -36,6 +49,10 @@ jobs:
           flutter build apk --release --split-per-abi
           --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }}
           --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}
+          --dart-define=FB_PROJECT_ID=$FB_PROJECT_ID
+          --dart-define=FB_SENDER_ID=$FB_SENDER_ID
+          --dart-define=FB_APP_ID=$FB_APP_ID
+          --dart-define=FB_API_KEY=$FB_API_KEY
 
       - name: Ganti nama APK
         run: |
