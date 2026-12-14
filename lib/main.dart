@@ -1,10 +1,63 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'config.dart';
 
 const kGreen = Color(0xFF008069);
 const kAccent = Color(0xFF00A884);
+
+// ---------- notifikasi push (Firebase) ----------
+const _fbApiKey = String.fromEnvironment('FB_API_KEY');
+const _fbAppId = String.fromEnvironment('FB_APP_ID');
+const _fbSenderId = String.fromEnvironment('FB_SENDER_ID');
+const _fbProjectId = String.fromEnvironment('FB_PROJECT_ID');
+
+bool pushEnabled = false;
+bool _tokenListenerAdded = false;
+
+Future<void> initPush() async {
+  if (_fbApiKey.isEmpty || _fbAppId.isEmpty) return;
+  try {
+    await Firebase.initializeApp(
+      options: const FirebaseOptions(
+        apiKey: _fbApiKey,
+        appId: _fbAppId,
+        messagingSenderId: _fbSenderId,
+        projectId: _fbProjectId,
+      ),
+    );
+    pushEnabled = true;
+  } catch (_) {}
+}
+
+Future<void> registerPush() async {
+  if (!pushEnabled) return;
+  try {
+    final fm = FirebaseMessaging.instance;
+    await fm.requestPermission();
+    final token = await fm.getToken();
+    if (token != null) {
+      await supabase.rpc('register_device', params: {'p_token': token});
+    }
+    if (!_tokenListenerAdded) {
+      _tokenListenerAdded = true;
+      fm.onTokenRefresh.listen((t) {
+        supabase.rpc('register_device', params: {'p_token': t});
+      });
+    }
+  } catch (_) {}
+}
+
+Future<void> logout() async {
+  try {
+    if (pushEnabled) await FirebaseMessaging.instance.deleteToken();
+  } catch (_) {}
+  await supabase.auth.signOut();
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -12,6 +65,7 @@ Future<void> main() async {
     url: Config.supabaseUrl,
     anonKey: Config.supabaseAnonKey,
   );
+  await initPush();
   runApp(const AvyraApp());
 }
 
@@ -92,7 +146,7 @@ class AvyraApp extends StatelessWidget {
         stream: supabase.auth.onAuthStateChange,
         builder: (context, _) => supabase.auth.currentSession == null
             ? const LoginScreen()
-            : const ChatListScreen(),
+            : const HomeScreen(),
       ),
     );
   }
@@ -362,6 +416,50 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 }
 
+// ---------- beranda (tab Chat & Status) ----------
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int _tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    registerPush();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: IndexedStack(
+        index: _tab,
+        children: const [ChatListScreen(), StatusScreen()],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (i) => setState(() => _tab = i),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.chat_outlined),
+            selectedIcon: Icon(Icons.chat),
+            label: 'Chat',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.donut_large_outlined),
+            selectedIcon: Icon(Icons.donut_large),
+            label: 'Status',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 // ---------- daftar chat ----------
 class ChatListScreen extends StatefulWidget {
   const ChatListScreen({super.key});
@@ -372,6 +470,7 @@ class ChatListScreen extends StatefulWidget {
 
 class _ChatListScreenState extends State<ChatListScreen> {
   List<Map<String, dynamic>> _profiles = [];
+  String _myName = 'Saya';
   bool _loading = true;
   String? _error;
   bool _searching = false;
@@ -393,14 +492,13 @@ class _ChatListScreenState extends State<ChatListScreen> {
 
   Future<void> _load() async {
     try {
-      final data = await supabase
-          .from('profiles')
-          .select()
-          .neq('id', _me)
-          .order('username');
+      final data = await supabase.from('profiles').select().order('username');
+      final all = List<Map<String, dynamic>>.from(data);
       if (!mounted) return;
       setState(() {
-        _profiles = List<Map<String, dynamic>>.from(data);
+        _profiles = all.where((p) => p['id'] != _me).toList();
+        final mine = all.where((p) => p['id'] == _me);
+        if (mine.isNotEmpty) _myName = '${mine.first['username'] ?? 'Saya'}';
         _loading = false;
         _error = null;
       });
@@ -464,10 +562,10 @@ class _ChatListScreenState extends State<ChatListScreen> {
     }
 
     final q = _query.toLowerCase();
-    final list = _profiles
+    final others = _profiles
         .where((p) => '${p['username'] ?? ''}'.toLowerCase().contains(q))
         .toList();
-    list.sort((a, b) {
+    others.sort((a, b) {
       final la = last[a['id']];
       final lb = last[b['id']];
       if (la != null && lb != null) return msgTime(lb).compareTo(msgTime(la));
@@ -476,30 +574,53 @@ class _ChatListScreenState extends State<ChatListScreen> {
       return '${a['username']}'.compareTo('${b['username']}');
     });
 
-    if (list.isEmpty) {
-      return _query.isEmpty
-          ? _info(Icons.people_outline, 'Belum ada pengguna lain',
-              'Ajak temanmu daftar di AVYRA, lalu tarik layar ke bawah untuk menyegarkan.')
-          : _info(Icons.search_off, 'Tidak ditemukan', '');
-    }
+    final self = <String, dynamic>{
+      'id': _me,
+      'username': _myName,
+      '__self': true,
+    };
+    final showSelf =
+        q.isEmpty || _myName.toLowerCase().contains(q) || 'kamu'.contains(q);
+    final items = <Map<String, dynamic>>[if (showSelf) self, ...others];
+    if (items.isEmpty) return _info(Icons.search_off, 'Tidak ditemukan', '');
 
+    final showHint = _profiles.isEmpty && q.isEmpty;
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+
     return ListView.separated(
       physics: const AlwaysScrollableScrollPhysics(),
-      itemCount: list.length,
+      itemCount: items.length + (showHint ? 1 : 0),
       separatorBuilder: (_, __) =>
           Divider(height: 1, indent: 82, color: muted.withOpacity(0.15)),
       itemBuilder: (context, i) {
-        final p = list[i];
-        final name = '${p['username'] ?? 'User'}';
+        if (i >= items.length) {
+          return Padding(
+            padding: const EdgeInsets.all(32),
+            child: Text(
+              'Ajak temanmu daftar di AVYRA, lalu tarik layar ke bawah untuk menyegarkan.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: muted),
+            ),
+          );
+        }
+        final p = items[i];
+        final isSelf = p['__self'] == true;
+        final uname = '${p['username'] ?? 'User'}';
+        final name = isSelf ? '$uname (Kamu)' : uname;
         final lm = last[p['id']];
-        final preview = lm == null
-            ? 'Ketuk untuk mulai ngobrol'
-            : '${lm['sender_id'] == _me ? 'Kamu: ' : ''}${lm['content']}';
+        String preview;
+        if (lm == null) {
+          preview = isSelf
+              ? 'Kirim pesan ke dirimu sendiri'
+              : 'Ketuk untuk mulai ngobrol';
+        } else {
+          final prefix = (!isSelf && lm['sender_id'] == _me) ? 'Kamu: ' : '';
+          preview = '$prefix${lm['content']}';
+        }
         return ListTile(
           contentPadding:
               const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-          leading: Avatar(name: name, radius: 26),
+          leading: Avatar(name: uname, radius: 26),
           title: Text(name,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -516,8 +637,8 @@ class _ChatListScreenState extends State<ChatListScreen> {
           onTap: () => Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (_) =>
-                  ChatScreen(peerId: p['id'] as String, peerName: name),
+              builder: (_) => ChatScreen(
+                  peerId: p['id'] as String, peerName: name, isSelf: isSelf),
             ),
           ),
         );
@@ -561,7 +682,7 @@ class _ChatListScreenState extends State<ChatListScreen> {
             ),
           PopupMenuButton<String>(
             onSelected: (v) {
-              if (v == 'logout') supabase.auth.signOut();
+              if (v == 'logout') logout();
             },
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'logout', child: Text('Keluar')),
@@ -584,7 +705,13 @@ class _ChatListScreenState extends State<ChatListScreen> {
 class ChatScreen extends StatefulWidget {
   final String peerId;
   final String peerName;
-  const ChatScreen({super.key, required this.peerId, required this.peerName});
+  final bool isSelf;
+  const ChatScreen({
+    super.key,
+    required this.peerId,
+    required this.peerName,
+    this.isSelf = false,
+  });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -682,7 +809,10 @@ class _ChatScreenState extends State<ChatScreen> {
                               : Colors.white70,
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: Text('Belum ada pesan. Sapa ${widget.peerName}!',
+                        child: Text(
+                            widget.isSelf
+                                ? 'Catat apa saja di sini. Hanya kamu yang bisa melihatnya.'
+                                : 'Belum ada pesan. Sapa ${widget.peerName}!',
                             style: TextStyle(
                                 color:
                                     dark ? Colors.white70 : Colors.black54)),
@@ -837,6 +967,475 @@ class Bubble extends StatelessWidget {
             Text(text, style: TextStyle(color: fg, fontSize: 15.5)),
             Text(time, style: TextStyle(color: sub, fontSize: 11)),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+
+// ---------- STATUS ----------
+const kStatusColors = [
+  Color(0xFF128C7E),
+  Color(0xFF5E35B1),
+  Color(0xFFD81B60),
+  Color(0xFFE65100),
+  Color(0xFF1565C0),
+  Color(0xFF2E7D32),
+  Color(0xFF424242),
+];
+
+class StatusRing extends StatelessWidget {
+  final String name;
+  final bool active;
+  const StatusRing({super.key, required this.name, required this.active});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(
+            color: active ? kAccent : Colors.transparent, width: 2.5),
+      ),
+      child: Avatar(name: name, radius: 23),
+    );
+  }
+}
+
+class StatusScreen extends StatefulWidget {
+  const StatusScreen({super.key});
+
+  @override
+  State<StatusScreen> createState() => _StatusScreenState();
+}
+
+class _StatusScreenState extends State<StatusScreen> {
+  bool _loading = true;
+  String? _error;
+  final Map<String, String> _names = {};
+  Map<String, List<Map<String, dynamic>>> _byUser = {};
+
+  String get _me => supabase.auth.currentUser!.id;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final profiles = await supabase.from('profiles').select('id, username');
+      final since = DateTime.now()
+          .toUtc()
+          .subtract(const Duration(hours: 24))
+          .toIso8601String();
+      final rows = await supabase
+          .from('statuses')
+          .select()
+          .gte('created_at', since)
+          .order('created_at', ascending: true);
+      final grouped = <String, List<Map<String, dynamic>>>{};
+      for (final r in List<Map<String, dynamic>>.from(rows)) {
+        grouped.putIfAbsent('${r['user_id']}', () => []).add(r);
+      }
+      if (!mounted) return;
+      setState(() {
+        for (final p in List<Map<String, dynamic>>.from(profiles)) {
+          _names['${p['id']}'] = '${p['username'] ?? 'User'}';
+        }
+        _byUser = grouped;
+        _loading = false;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _create() async {
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => const StatusComposer()),
+    );
+    if (ok == true) _load();
+  }
+
+  Future<void> _open(String uid, List<Map<String, dynamic>> items) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => StatusViewer(
+          name: _names[uid] ?? 'User',
+          items: items,
+          isMine: uid == _me,
+        ),
+      ),
+    );
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final mine = _byUser[_me] ?? const <Map<String, dynamic>>[];
+    final others = _byUser.entries.where((e) => e.key != _me).toList()
+      ..sort((a, b) => msgTime(b.value.last).compareTo(msgTime(a.value.last)));
+
+    String when(Map<String, dynamic> m) {
+      final t = msgTime(m);
+      return '${dayLabel(t)}, ${hm(t)}';
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        automaticallyImplyLeading: false,
+        title: const Text('Status',
+            style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1)),
+      ),
+      floatingActionButton: FloatingActionButton(
+        backgroundColor: isDark(context) ? kAccent : kGreen,
+        foregroundColor: Colors.white,
+        onPressed: _create,
+        child: const Icon(Icons.edit),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                children: [
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text('Gagal memuat status: $_error',
+                          style: TextStyle(color: muted)),
+                    ),
+                  ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 4),
+                    leading: StatusRing(
+                        name: _names[_me] ?? 'Saya', active: mine.isNotEmpty),
+                    title: const Text('Status saya',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w600, fontSize: 16.5)),
+                    subtitle: Text(
+                      mine.isEmpty
+                          ? 'Ketuk untuk menambah status'
+                          : '${mine.length} pembaruan · ${when(mine.last)}',
+                      style: TextStyle(color: muted),
+                    ),
+                    onTap: () => mine.isEmpty ? _create() : _open(_me, mine),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
+                    child: Text('Pembaruan terbaru',
+                        style: TextStyle(
+                            color: muted, fontWeight: FontWeight.w600)),
+                  ),
+                  if (others.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text('Belum ada status dari temanmu.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: muted)),
+                    ),
+                  for (final e in others)
+                    ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 4),
+                      leading: StatusRing(
+                          name: _names[e.key] ?? 'User', active: true),
+                      title: Text(_names[e.key] ?? 'User',
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w600, fontSize: 16.5)),
+                      subtitle: Text(when(e.value.last),
+                          style: TextStyle(color: muted)),
+                      onTap: () => _open(e.key, e.value),
+                    ),
+                  const SizedBox(height: 80),
+                ],
+              ),
+            ),
+    );
+  }
+}
+
+class StatusComposer extends StatefulWidget {
+  const StatusComposer({super.key});
+
+  @override
+  State<StatusComposer> createState() => _StatusComposerState();
+}
+
+class _StatusComposerState extends State<StatusComposer> {
+  final _c = TextEditingController();
+  int _color = 0;
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  Future<void> _post() async {
+    final text = _c.text.trim();
+    if (text.isEmpty) return;
+    setState(() => _sending = true);
+    try {
+      await supabase.from('statuses').insert({
+        'user_id': supabase.auth.currentUser!.id,
+        'content': text,
+        'bg_color': _color,
+      });
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Gagal posting: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: kStatusColors[_color],
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        foregroundColor: Colors.white,
+        elevation: 0,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.palette_outlined),
+            onPressed: () =>
+                setState(() => _color = (_color + 1) % kStatusColors.length),
+          ),
+        ],
+      ),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: TextField(
+            controller: _c,
+            autofocus: true,
+            maxLines: null,
+            maxLength: 300,
+            textAlign: TextAlign.center,
+            cursorColor: Colors.white,
+            style: const TextStyle(
+                color: Colors.white, fontSize: 28, fontWeight: FontWeight.w500),
+            decoration: const InputDecoration(
+              hintText: 'Ketik status',
+              hintStyle: TextStyle(color: Colors.white60),
+              border: InputBorder.none,
+              counterStyle: TextStyle(color: Colors.white70),
+            ),
+          ),
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        backgroundColor: Colors.white,
+        foregroundColor: kGreen,
+        onPressed: _sending ? null : _post,
+        child: _sending
+            ? const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.5))
+            : const Icon(Icons.send_rounded),
+      ),
+    );
+  }
+}
+
+class StatusViewer extends StatefulWidget {
+  final String name;
+  final List<Map<String, dynamic>> items;
+  final bool isMine;
+  const StatusViewer({
+    super.key,
+    required this.name,
+    required this.items,
+    required this.isMine,
+  });
+
+  @override
+  State<StatusViewer> createState() => _StatusViewerState();
+}
+
+class _StatusViewerState extends State<StatusViewer> {
+  static const _dur = Duration(seconds: 5);
+  int _i = 0;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _start() {
+    _timer?.cancel();
+    _timer = Timer(_dur, _next);
+  }
+
+  void _next() {
+    if (!mounted) return;
+    if (_i < widget.items.length - 1) {
+      setState(() => _i++);
+      _start();
+    } else {
+      Navigator.pop(context);
+    }
+  }
+
+  void _prev() {
+    if (_i > 0) {
+      setState(() => _i--);
+      _start();
+    }
+  }
+
+  Future<void> _delete() async {
+    _timer?.cancel();
+    try {
+      await supabase
+          .from('statuses')
+          .delete()
+          .eq('id', widget.items[_i]['id']);
+    } catch (_) {}
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.items[_i];
+    final color = kStatusColors[
+        ((item['bg_color'] ?? 0) as num).toInt() % kStatusColors.length];
+    final t = msgTime(item);
+
+    return Scaffold(
+      backgroundColor: color,
+      body: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapUp: (d) {
+          final w = MediaQuery.of(context).size.width;
+          if (d.globalPosition.dx < w / 3) {
+            _prev();
+          } else {
+            _next();
+          }
+        },
+        child: SafeArea(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                child: Row(
+                  children: [
+                    for (var k = 0; k < widget.items.length; k++)
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 2),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(2),
+                            child: k == _i
+                                ? TweenAnimationBuilder<double>(
+                                    key: ValueKey(_i),
+                                    tween: Tween(begin: 0, end: 1),
+                                    duration: _dur,
+                                    builder: (_, v, __) =>
+                                        LinearProgressIndicator(
+                                      value: v,
+                                      minHeight: 3,
+                                      backgroundColor: Colors.white30,
+                                      valueColor:
+                                          const AlwaysStoppedAnimation<Color>(
+                                              Colors.white),
+                                    ),
+                                  )
+                                : LinearProgressIndicator(
+                                    value: k < _i ? 1 : 0,
+                                    minHeight: 3,
+                                    backgroundColor: Colors.white30,
+                                    valueColor:
+                                        const AlwaysStoppedAnimation<Color>(
+                                            Colors.white),
+                                  ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 6, 4, 0),
+                child: Row(
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                    Avatar(name: widget.name, radius: 18),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(widget.name,
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 16)),
+                          Text('${dayLabel(t)}, ${hm(t)}',
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                    if (widget.isMine)
+                      IconButton(
+                        icon: const Icon(Icons.delete_outline,
+                            color: Colors.white),
+                        onPressed: _delete,
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: Text(
+                      '${item['content']}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w500),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
