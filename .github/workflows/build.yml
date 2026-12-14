@@ -42,6 +42,19 @@ jobs:
             echo "GOOGLE_SERVICES_JSON belum diisi, notifikasi dinonaktifkan"
           fi
 
+      - name: Matikan lint Android (crash di plugin Firebase)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/no-lint.gradle <<'GRADLE'
+          gradle.taskGraph.whenReady { graph ->
+            graph.allTasks.each { t ->
+              if (t.name.toLowerCase().contains('lint')) {
+                t.enabled = false
+              }
+            }
+          }
+          GRADLE
+
       - run: flutter pub get
 
       - name: Build APK
